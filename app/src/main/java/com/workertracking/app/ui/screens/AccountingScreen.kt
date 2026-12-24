@@ -40,7 +40,9 @@ import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.Group
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.Payments
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
@@ -76,53 +78,101 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
-import com.workertracking.app.model.AdvancePayment
+import com.workertracking.app.model.AccountingCalculator
 import com.workertracking.app.model.DateAdvanceGroup
+import com.workertracking.app.model.FinancialOperation
+import com.workertracking.app.model.FinancialOperationType
 import com.workertracking.app.model.Worker
+import com.workertracking.app.ui.components.AllTimeAccountingSummaryCard
+import com.workertracking.app.ui.components.FinancialOperationCard
+import com.workertracking.app.ui.components.RateHistoryDialog
+import com.workertracking.app.ui.components.SalaryPaymentFormDialog
+import com.workertracking.app.ui.components.WorkerAllTimePayrollCard
 import com.workertracking.app.ui.theme.ColorAbsent
-import com.workertracking.app.ui.theme.ColorAbsentBg
 import com.workertracking.app.ui.theme.ColorPresent
 import com.workertracking.app.ui.theme.ColorPresentBg
 import com.workertracking.app.ui.theme.PrimaryBlue
 import com.workertracking.app.viewmodel.MainViewModel
 import java.util.Calendar
 
+private enum class AccountingSubTab(val title: String) {
+    PAYROLL("Расчёт"),
+    STATEMENTS("Ведомости"),
+    OPERATIONS("Операции")
+}
+
 @Composable
 fun AccountingScreen(viewModel: MainViewModel) {
     val context = LocalContext.current
     val settings by viewModel.appSettings.collectAsState()
     val allWorkers by viewModel.workers.collectAsState()
+    val currentMonth by viewModel.currentMonth.collectAsState()
     val dateGroups by viewModel.dateAdvanceGroups.collectAsState()
+    val accountingSnapshot by viewModel.allTimeAccounting.collectAsState()
     val operationStatus by viewModel.operationStatus.collectAsState()
 
+    var selectedSubTab by remember { mutableStateOf(AccountingSubTab.PAYROLL) }
     var searchQuery by remember { mutableStateOf("") }
-    var showCreateDialog by remember { mutableStateOf(false) }
+    var operationTypeFilter by remember { mutableStateOf<FinancialOperationType?>(null) }
+
+    var showCreateStatementDialog by remember { mutableStateOf(false) }
     var editingGroup by remember { mutableStateOf<DateAdvanceGroup?>(null) }
     var groupToDelete by remember { mutableStateOf<DateAdvanceGroup?>(null) }
     var showPasteDialog by remember { mutableStateOf(false) }
 
-    // Filter statements by search query (by date or worker name in the list)
+    var showSalaryDialog by remember { mutableStateOf(false) }
+    var salaryTargetWorker by remember { mutableStateOf<Worker?>(null) }
+    var showRateDialog by remember { mutableStateOf(false) }
+    var rateTargetWorker by remember { mutableStateOf<Worker?>(null) }
+    var operationToDelete by remember { mutableStateOf<FinancialOperation?>(null) }
+
+    val filteredPayrolls = if (searchQuery.isBlank()) {
+        accountingSnapshot.workerPayrolls
+    } else {
+        accountingSnapshot.workerPayrolls.filter {
+            it.worker.fullName.contains(searchQuery, ignoreCase = true) ||
+                it.worker.position.contains(searchQuery, ignoreCase = true)
+        }
+    }
+
     val filteredGroups = if (searchQuery.isBlank()) {
         dateGroups
     } else {
         dateGroups.filter { group ->
             group.date.contains(searchQuery, ignoreCase = true) ||
-            group.items.any { it.workerName.contains(searchQuery, ignoreCase = true) }
+                group.items.any { it.workerName.contains(searchQuery, ignoreCase = true) }
         }
     }
 
-    val totalAdvancesSum = dateGroups.sumOf { it.totalAmount }
-    val totalPayoutsCount = dateGroups.sumOf { it.items.size }
+    val filteredOperations = accountingSnapshot.allOperations.filter { op ->
+        val matchesType = operationTypeFilter == null || op.type == operationTypeFilter
+        val matchesQuery = searchQuery.isBlank() ||
+            op.workerName.contains(searchQuery, ignoreCase = true) ||
+            op.date.contains(searchQuery, ignoreCase = true) ||
+            op.comment.contains(searchQuery, ignoreCase = true) ||
+            op.paymentMethod.contains(searchQuery, ignoreCase = true)
+        matchesType && matchesQuery
+    }
 
     Scaffold(
         floatingActionButton = {
             FloatingActionButton(
-                onClick = { showCreateDialog = true },
+                onClick = {
+                    if (selectedSubTab == AccountingSubTab.STATEMENTS) {
+                        showCreateStatementDialog = true
+                    } else {
+                        salaryTargetWorker = null
+                        showSalaryDialog = true
+                    }
+                },
                 containerColor = MaterialTheme.colorScheme.primary,
                 contentColor = MaterialTheme.colorScheme.onPrimary,
                 shape = CircleShape
             ) {
-                Icon(imageVector = Icons.Default.Add, contentDescription = "Создать ведомость")
+                Icon(
+                    imageVector = if (selectedSubTab == AccountingSubTab.STATEMENTS) Icons.Default.Add else Icons.Default.Payments,
+                    contentDescription = if (selectedSubTab == AccountingSubTab.STATEMENTS) "Создать ведомость" else "Выплатить зарплату"
+                )
             }
         }
     ) { padding ->
@@ -132,7 +182,7 @@ fun AccountingScreen(viewModel: MainViewModel) {
                 .padding(padding)
                 .padding(horizontal = 16.dp, vertical = 10.dp)
         ) {
-            // Header (точно как во вкладке «Рабочие»)
+            // Header
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -145,24 +195,58 @@ fun AccountingScreen(viewModel: MainViewModel) {
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = "Ведомостей: ${dateGroups.size} • Выплат: $totalPayoutsCount • Итого: ${totalAdvancesSum.toInt()} zł",
+                        text = "Работников: ${accountingSnapshot.workersCount} • Операций: ${accountingSnapshot.allOperations.size}",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
 
-                // Quick Paste button
-                OutlinedButton(
-                    onClick = { showPasteDialog = true },
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Icon(imageVector = Icons.Default.ContentPaste, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text("Вставить", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            rateTargetWorker = null
+                            showRateDialog = true
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = ButtonDefaults.TextButtonContentPadding
+                    ) {
+                        Icon(imageVector = Icons.Default.History, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Ставки", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
+
+                    Button(
+                        onClick = {
+                            viewModel.exportAllTimeAccountingExcel { exportedFile ->
+                                val shareIntent = viewModel.excelManager.getShareIntent(exportedFile)
+                                context.startActivity(
+                                    Intent.createChooser(shareIntent, "Поделиться бухгалтерией (Buhgalteria_DreamHaus.xlsx)")
+                                )
+                            }
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = ColorPresent),
+                        contentPadding = ButtonDefaults.TextButtonContentPadding
+                    ) {
+                        Icon(imageVector = Icons.Default.FileDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Excel", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
                 }
             }
 
-            Spacer(modifier = Modifier.height(10.dp))
+            Spacer(modifier = Modifier.height(8.dp))
+
+            // All-time Financial Summary Card
+            AllTimeAccountingSummaryCard(
+                snapshot = accountingSnapshot,
+                onOpenRateCheck = {
+                    rateTargetWorker = null
+                    showRateDialog = true
+                }
+            )
+
+            Spacer(modifier = Modifier.height(8.dp))
 
             // Operation status message banner
             if (operationStatus != null) {
@@ -194,77 +278,192 @@ fun AccountingScreen(viewModel: MainViewModel) {
                 }
             }
 
-            // Search (Поиск по дате или имени)
-            OutlinedTextField(
-                value = searchQuery,
-                onValueChange = { searchQuery = it },
-                placeholder = { Text("Поиск по дате (13.10.2026) или фамилии...") },
-                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+            // Sub-tabs: Расчёт | Ведомости | Операции
+            Row(
                 modifier = Modifier.fillMaxWidth(),
-                singleLine = true,
-                shape = RoundedCornerShape(12.dp)
-            )
-
-            Spacer(modifier = Modifier.height(10.dp))
-
-            // Statements List
-            if (filteredGroups.isEmpty()) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .weight(1f),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Icon(
-                            imageVector = Icons.Default.Description,
-                            contentDescription = null,
-                            modifier = Modifier.size(48.dp),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
-                        )
-                        Spacer(modifier = Modifier.height(10.dp))
-                        Text(
-                            text = if (searchQuery.isNotBlank()) "Ничего не найдено по запросу" else "Ведомостей пока нет.\nНажмите «+» чтобы создать первую ведомость.",
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            fontSize = 14.sp
-                        )
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                AccountingSubTab.values().forEach { tab ->
+                    val isSelected = selectedSubTab == tab
+                    Surface(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { selectedSubTab = tab },
+                        color = if (isSelected) PrimaryBlue else MaterialTheme.colorScheme.surfaceVariant,
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier.padding(vertical = 8.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = tab.title,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (isSelected) Color.White else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
                 }
-            } else {
-                LazyColumn(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    items(filteredGroups) { group ->
-                        StatementCard(
-                            group = group,
-                            onEdit = { editingGroup = group },
-                            onDelete = { groupToDelete = group },
-                            onExportTxt = {
-                                val textFile = viewModel.excelManager.exportDateAdvanceGroupToTextFile(group)
-                                val shareIntent = viewModel.excelManager.getTextFileShareIntent(
-                                    textFile,
-                                    "Ведомость авансов за ${group.date}"
-                                )
-                                context.startActivity(Intent.createChooser(shareIntent, "Экспорт ведомости в текстовый документ (.txt)"))
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            // Search bar + quick actions row
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    placeholder = {
+                        Text(
+                            when (selectedSubTab) {
+                                AccountingSubTab.PAYROLL -> "Поиск работника..."
+                                AccountingSubTab.STATEMENTS -> "Поиск по дате или фамилии..."
+                                AccountingSubTab.OPERATIONS -> "Поиск по дате, работнику, комментарию..."
                             },
-                            onCopy = {
-                                val text = group.formatAsShareText()
-                                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                clipboard.setPrimaryClip(ClipData.newPlainText("Ведомость ${group.date}", text))
-                                Toast.makeText(context, "Ведомость скопирована в буфер", Toast.LENGTH_SHORT).show()
-                            }
+                            fontSize = 13.sp
                         )
+                    },
+                    leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                    modifier = Modifier.weight(1f),
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp)
+                )
+
+                if (selectedSubTab == AccountingSubTab.STATEMENTS) {
+                    OutlinedButton(
+                        onClick = { showPasteDialog = true },
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Icon(imageVector = Icons.Default.ContentPaste, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Вставить", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+
+            if (selectedSubTab == AccountingSubTab.OPERATIONS) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(
+                        null to "Все (${accountingSnapshot.allOperations.size})",
+                        FinancialOperationType.ADVANCE to "Авансы",
+                        FinancialOperationType.SALARY to "Зарплата"
+                    ).forEach { (filterType, label) ->
+                        val active = operationTypeFilter == filterType
+                        Surface(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { operationTypeFilter = filterType },
+                            color = if (active) PrimaryBlue.copy(alpha = 0.18f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
+                        ) {
+                            Text(
+                                text = label,
+                                fontSize = 11.sp,
+                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                color = if (active) PrimaryBlue else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            when (selectedSubTab) {
+                AccountingSubTab.PAYROLL -> {
+                    if (filteredPayrolls.isEmpty()) {
+                        EmptyAccountingState("Нет данных по работникам")
+                    } else {
+                        LazyColumn(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            items(filteredPayrolls, key = { it.worker.id }) { payroll ->
+                                WorkerAllTimePayrollCard(
+                                    payroll = payroll,
+                                    onAddSalaryPayment = {
+                                        salaryTargetWorker = payroll.worker
+                                        showSalaryDialog = true
+                                    },
+                                    onOpenRateHistory = {
+                                        rateTargetWorker = payroll.worker
+                                        showRateDialog = true
+                                    }
+                                )
+                            }
+                            item { Spacer(modifier = Modifier.height(64.dp)) }
+                        }
+                    }
+                }
+
+                AccountingSubTab.STATEMENTS -> {
+                    if (filteredGroups.isEmpty()) {
+                        EmptyAccountingState(
+                            if (searchQuery.isNotBlank()) "Ничего не найдено по запросу"
+                            else "Ведомостей пока нет.\nНажмите «+» чтобы создать первую ведомость."
+                        )
+                    } else {
+                        LazyColumn(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            items(filteredGroups) { group ->
+                                StatementCard(
+                                    group = group,
+                                    onEdit = { editingGroup = group },
+                                    onDelete = { groupToDelete = group },
+                                    onExportTxt = {
+                                        val textFile = viewModel.excelManager.exportDateAdvanceGroupToTextFile(group)
+                                        val shareIntent = viewModel.excelManager.getTextFileShareIntent(
+                                            textFile,
+                                            "Ведомость авансов за ${group.date}"
+                                        )
+                                        context.startActivity(Intent.createChooser(shareIntent, "Экспорт ведомости в текстовый документ (.txt)"))
+                                    },
+                                    onCopy = {
+                                        val text = group.formatAsShareText()
+                                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                        clipboard.setPrimaryClip(ClipData.newPlainText("Ведомость ${group.date}", text))
+                                        Toast.makeText(context, "Ведомость скопирована в буфер", Toast.LENGTH_SHORT).show()
+                                    }
+                                )
+                            }
+                            item { Spacer(modifier = Modifier.height(64.dp)) }
+                        }
+                    }
+                }
+
+                AccountingSubTab.OPERATIONS -> {
+                    if (filteredOperations.isEmpty()) {
+                        EmptyAccountingState("Финансовых операций не найдено")
+                    } else {
+                        LazyColumn(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            items(filteredOperations, key = { "${it.type.code}_${it.id}" }) { op ->
+                                FinancialOperationCard(
+                                    operation = op,
+                                    onDelete = { operationToDelete = op }
+                                )
+                            }
+                            item { Spacer(modifier = Modifier.height(64.dp)) }
+                        }
                     }
                 }
             }
         }
     }
 
-    // ==========================================
-    // 1. CREATE STATEMENT DIALOG
-    // ==========================================
-    if (showCreateDialog) {
+    // 1. CREATE ADVANCE STATEMENT DIALOG
+    if (showCreateStatementDialog) {
         StatementFormDialog(
             title = "Новая ведомость выплат",
             initialDate = "%02d.%02d.%04d".format(
@@ -274,24 +473,21 @@ fun AccountingScreen(viewModel: MainViewModel) {
             ),
             initialItems = emptyList(),
             allWorkers = allWorkers.filter { it.isActive },
-            onDismiss = { showCreateDialog = false },
+            onDismiss = { showCreateStatementDialog = false },
             onSave = { date, list ->
                 viewModel.saveAdvanceSheet(
                     oldDate = null,
                     newDate = date,
                     payments = list
                 )
-                showCreateDialog = false
+                showCreateStatementDialog = false
             }
         )
     }
 
-    // ==========================================
-    // 2. EDIT STATEMENT DIALOG
-    // ==========================================
+    // 2. EDIT ADVANCE STATEMENT DIALOG
     editingGroup?.let { group ->
         val activeWorkers = allWorkers.filter { it.isActive }
-        // Map existing advance payments into (Worker, Amount) list
         val currentItems = group.orderedItems.mapNotNull { adv ->
             val w = allWorkers.firstOrNull { it.id == adv.workerId }
                 ?: Worker(id = adv.workerId, orderIndex = 0, fullName = adv.workerName)
@@ -315,9 +511,7 @@ fun AccountingScreen(viewModel: MainViewModel) {
         )
     }
 
-    // ==========================================
-    // 3. DELETE CONFIRMATION DIALOG
-    // ==========================================
+    // 3. DELETE STATEMENT CONFIRMATION
     groupToDelete?.let { target ->
         AlertDialog(
             onDismissRequest = { groupToDelete = null },
@@ -343,9 +537,7 @@ fun AccountingScreen(viewModel: MainViewModel) {
         )
     }
 
-    // ==========================================
     // 4. QUICK PASTE TEXT DIALOG
-    // ==========================================
     if (showPasteDialog) {
         PasteAdvanceTextDialog(
             onDismiss = { showPasteDialog = false },
@@ -358,6 +550,106 @@ fun AccountingScreen(viewModel: MainViewModel) {
                 }
             }
         )
+    }
+
+    // 5. FINAL SALARY PAYMENT DIALOG
+    if (showSalaryDialog) {
+        SalaryPaymentFormDialog(
+            workers = allWorkers,
+            workerPayrolls = accountingSnapshot.workerPayrolls,
+            initialWorker = salaryTargetWorker,
+            currentMonth = currentMonth,
+            onDismiss = { showSalaryDialog = false },
+            onSave = { worker, date, amount, periodYear, periodMonth, paymentMethod, comment ->
+                viewModel.addSalaryPayment(
+                    workerId = worker.id,
+                    workerName = worker.fullName,
+                    date = date,
+                    amount = amount,
+                    periodYear = periodYear,
+                    periodMonth = periodMonth,
+                    paymentMethod = paymentMethod,
+                    comment = comment
+                )
+                showSalaryDialog = false
+            }
+        )
+    }
+
+    // 6. RATE HISTORY & VERIFICATION DIALOG
+    if (showRateDialog) {
+        RateHistoryDialog(
+            workers = allWorkers,
+            workerPayrolls = accountingSnapshot.workerPayrolls,
+            initialWorker = rateTargetWorker,
+            onDismiss = { showRateDialog = false },
+            onAddRate = { workerId, rate, effectiveFrom, note ->
+                viewModel.addOrUpdateRateHistory(workerId, rate, effectiveFrom, note)
+            },
+            onDeleteRate = { id ->
+                viewModel.deleteRateHistory(id)
+            },
+            onConfirmCurrentRate = { workerId ->
+                viewModel.confirmCurrentRateForWorker(workerId)
+            },
+            onConfirmAllRates = {
+                viewModel.confirmAllUnverifiedRates()
+            }
+        )
+    }
+
+    // 7. DELETE OPERATION CONFIRMATION
+    operationToDelete?.let { op ->
+        AlertDialog(
+            onDismissRequest = { operationToDelete = null },
+            title = { Text("Удалить операцию?") },
+            text = {
+                Text("${op.type.labelRu}: ${op.workerName}, ${AccountingCalculator.formatNumber(op.amount)} ${op.currency} от ${op.date}")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        if (op.type == FinancialOperationType.SALARY) {
+                            viewModel.deleteSalaryPayment(op.id)
+                        } else {
+                            viewModel.deleteAdvance(op.id)
+                        }
+                        operationToDelete = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = ColorAbsent)
+                ) {
+                    Text("Удалить")
+                }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = { operationToDelete = null }) {
+                    Text("Отмена")
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun EmptyAccountingState(message: String) {
+    Box(
+        modifier = Modifier.fillMaxSize(),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Icon(
+                imageVector = Icons.Default.Description,
+                contentDescription = null,
+                modifier = Modifier.size(48.dp),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+            Text(
+                text = message,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                fontSize = 14.sp
+            )
+        }
     }
 }
 

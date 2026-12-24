@@ -4,9 +4,12 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import androidx.core.content.FileProvider
+import com.workertracking.app.model.AllTimeAccountingSnapshot
 import com.workertracking.app.model.AttendanceEntry
 import com.workertracking.app.model.AttendanceStatus
+import com.workertracking.app.model.FinancialOperationType
 import com.workertracking.app.model.MonthInfo
+import com.workertracking.app.model.RateResolutionStatus
 import com.workertracking.app.model.Worker
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -548,6 +551,660 @@ class ExcelManager(private val context: Context) {
         sb.append("""<mergeCell ref="A2:L2"/>""")
         sb.append("</mergeCells>")
 
+        sb.append("</worksheet>")
+        return sb.toString()
+    }
+
+    // ==========================================
+    // 2B. EXPORT FULL ACCOUNTING BOOK (Buhgalteria_DreamHaus.xlsx)
+    // ==========================================
+
+    fun exportFullAccountingWorkbook(
+        snapshot: AllTimeAccountingSnapshot,
+        companyName: String = "DreamHaus",
+        responsiblePerson: String = "Maksym Terekhov"
+    ): File {
+        val excelDir = File(context.cacheDir, "excel").apply { mkdirs() }
+        val outputFile = File(excelDir, "Buhgalteria_DreamHaus.xlsx")
+
+        val sheetNames = listOf(
+            "01 Общая сводка",
+            "02 Все операции",
+            "03 Расчёт по работникам",
+            "04 Помесячная сводка",
+            "05 Рабочее время"
+        )
+
+        val typesXml = buildString {
+            append("""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""")
+            append("""<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">""")
+            append("""<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>""")
+            append("""<Default Extension="xml" ContentType="application/xml"/>""")
+            append("""<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>""")
+            append("""<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>""")
+            for (i in 1..sheetNames.size) {
+                append("""<Override PartName="/xl/worksheets/sheet$i.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>""")
+            }
+            append("</Types>")
+        }
+
+        val relsXml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>""".trimIndent()
+
+        val wbRelsXml = buildString {
+            append("""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""")
+            append("""<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">""")
+            for (i in 1..sheetNames.size) {
+                append("""<Relationship Id="rId$i" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet$i.xml"/>""")
+            }
+            append("""<Relationship Id="rId${sheetNames.size + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>""")
+            append("</Relationships>")
+        }
+
+        val workbookXml = buildString {
+            append("""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""")
+            append("""<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">""")
+            append("<sheets>")
+            sheetNames.forEachIndexed { index, name ->
+                val id = index + 1
+                append("""<sheet name="${escapeXml(name)}" sheetId="$id" r:id="rId$id"/>""")
+            }
+            append("</sheets>")
+            append("</workbook>")
+        }
+
+        val stylesXml = getAccountingStylesXml()
+        val sheet1Xml = buildSheet01SummaryXml(snapshot, companyName, responsiblePerson)
+        val sheet2Xml = buildSheet02OperationsXml(snapshot, companyName, responsiblePerson)
+        val sheet3Xml = buildSheet03WorkersPayrollXml(snapshot, companyName, responsiblePerson)
+        val sheet4Xml = buildSheet04MonthlySummaryXml(snapshot, companyName, responsiblePerson)
+        val sheet5Xml = buildSheet05WorkingHoursXml(snapshot, companyName, responsiblePerson)
+
+        FileOutputStream(outputFile).use { fos ->
+            ZipOutputStream(fos).use { zos ->
+                fun addFile(path: String, content: String) {
+                    zos.putNextEntry(ZipEntry(path))
+                    zos.write(content.toByteArray(Charsets.UTF_8))
+                    zos.closeEntry()
+                }
+                addFile("[Content_Types].xml", typesXml)
+                addFile("_rels/.rels", relsXml)
+                addFile("xl/_rels/workbook.xml.rels", wbRelsXml)
+                addFile("xl/workbook.xml", workbookXml)
+                addFile("xl/styles.xml", stylesXml)
+                addFile("xl/worksheets/sheet1.xml", sheet1Xml)
+                addFile("xl/worksheets/sheet2.xml", sheet2Xml)
+                addFile("xl/worksheets/sheet3.xml", sheet3Xml)
+                addFile("xl/worksheets/sheet4.xml", sheet4Xml)
+                addFile("xl/worksheets/sheet5.xml", sheet5Xml)
+            }
+        }
+
+        return outputFile
+    }
+
+    private fun getAccountingStylesXml(): String {
+        return """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <fonts count="10">
+    <font><sz val="10"/><name val="Calibri"/></font>
+    <font><b/><sz val="14"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font>
+    <font><i/><sz val="9"/><color rgb="FF475569"/><name val="Calibri"/></font>
+    <font><b/><sz val="10"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font>
+    <font><b/><sz val="10"/><color rgb="FF0F172A"/><name val="Calibri"/></font>
+    <font><b/><sz val="10"/><color rgb="FF047857"/><name val="Calibri"/></font>
+    <font><b/><sz val="10"/><color rgb="FF0369A1"/><name val="Calibri"/></font>
+    <font><b/><sz val="10"/><color rgb="FF92400E"/><name val="Calibri"/></font>
+    <font><b/><sz val="10"/><color rgb="FFB91C1C"/><name val="Calibri"/></font>
+    <font><b/><sz val="11"/><color rgb="FF0F172A"/><name val="Calibri"/></font>
+  </fonts>
+  <fills count="9">
+    <fill><patternFill patternType="none"/></fill>
+    <fill><patternFill patternType="gray125"/></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FF1E293B"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FF2563EB"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FFE2E8F0"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FFA7F3D0"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FFBAE6FD"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FFFDE68A"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FFFECACA"/></patternFill></fill>
+  </fills>
+  <borders count="2">
+    <border><left/><right/><top/><bottom/><diagonal/></border>
+    <border>
+      <left style="thin"><color rgb="FFCBD5E1"/></left>
+      <right style="thin"><color rgb="FFCBD5E1"/></right>
+      <top style="thin"><color rgb="FFCBD5E1"/></top>
+      <bottom style="thin"><color rgb="FFCBD5E1"/></bottom>
+    </border>
+  </borders>
+  <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
+  <cellXfs count="22">
+    <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
+    <xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>
+    <xf numFmtId="0" fontId="2" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>
+    <xf numFmtId="0" fontId="3" fillId="3" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf>
+    <xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>
+    <xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>
+    <xf numFmtId="4" fontId="0" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>
+    <xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>
+    <xf numFmtId="0" fontId="4" fillId="4" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>
+    <xf numFmtId="4" fontId="4" fillId="4" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>
+    <xf numFmtId="0" fontId="4" fillId="4" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>
+    <xf numFmtId="0" fontId="5" fillId="5" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>
+    <xf numFmtId="0" fontId="6" fillId="6" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>
+    <xf numFmtId="0" fontId="7" fillId="7" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>
+    <xf numFmtId="0" fontId="8" fillId="8" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>
+    <xf numFmtId="4" fontId="5" fillId="5" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>
+    <xf numFmtId="4" fontId="7" fillId="7" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>
+    <xf numFmtId="4" fontId="8" fillId="8" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>
+    <xf numFmtId="0" fontId="9" fillId="4" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>
+    <xf numFmtId="4" fontId="9" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>
+    <xf numFmtId="0" fontId="9" fillId="0" borderId="1" xfId="0" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>
+    <xf numFmtId="0" fontId="2" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>
+  </cellXfs>
+</styleSheet>""".trimIndent()
+    }
+
+    private fun xmlNum(value: Double): String {
+        val rounded = kotlin.math.round(value * 100.0) / 100.0
+        return if (rounded % 1.0 == 0.0) rounded.toLong().toString()
+        else String.format(java.util.Locale.US, "%.2f", rounded)
+    }
+
+    private fun appendTextCell(sb: StringBuilder, ref: String, style: Int, text: String) {
+        sb.append("""<c r="$ref" s="$style" t="inlineStr"><is><t>${escapeXml(text)}</t></is></c>""")
+    }
+
+    private fun appendNumCell(sb: StringBuilder, ref: String, style: Int, value: Double) {
+        sb.append("""<c r="$ref" s="$style"><v>${xmlNum(value)}</v></c>""")
+    }
+
+    private fun appendIntCell(sb: StringBuilder, ref: String, style: Int, value: Int) {
+        sb.append("""<c r="$ref" s="$style"><v>$value</v></c>""")
+    }
+
+    private fun appendFormulaCell(sb: StringBuilder, ref: String, style: Int, formula: String, cachedValue: Double) {
+        sb.append("""<c r="$ref" s="$style"><f>${escapeXml(formula)}</f><v>${xmlNum(cachedValue)}</v></c>""")
+    }
+
+    private fun buildSheetHeaderRows(
+        sb: StringBuilder,
+        title: String,
+        subtitle: String,
+        headers: List<String>
+    ) {
+        sb.append("""<row r="1" ht="30" customHeight="1">""")
+        appendTextCell(sb, "A1", 1, title)
+        sb.append("</row>")
+
+        sb.append("""<row r="2" ht="20" customHeight="1">""")
+        appendTextCell(sb, "A2", 2, subtitle)
+        sb.append("</row>")
+
+        sb.append("""<row r="3" ht="26" customHeight="1">""")
+        headers.forEachIndexed { idx, label ->
+            val col = getColumnLetter(idx + 1)
+            appendTextCell(sb, "${col}3", 3, label)
+        }
+        sb.append("</row>")
+    }
+
+    private fun balanceStyleIndex(balance: Double): Int = when {
+        balance > 0.005 -> 16 // Amber (остаток к выплате)
+        balance < -0.005 -> 17 // Red (переплата)
+        else -> 15 // Green (рассчитано)
+    }
+
+    private fun buildSheet01SummaryXml(
+        snapshot: AllTimeAccountingSnapshot,
+        companyName: String,
+        responsiblePerson: String
+    ): String {
+        val todayStr = LocalDate.now().format(DateTimeFormatter.ofPattern("dd.MM.yyyy"))
+        val sb = StringBuilder()
+        sb.append("""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""")
+        sb.append("""<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">""")
+        sb.append("<cols>")
+        sb.append("""<col min="1" max="1" width="38" customWidth="1"/>""")
+        sb.append("""<col min="2" max="2" width="22" customWidth="1"/>""")
+        sb.append("""<col min="3" max="3" width="44" customWidth="1"/>""")
+        sb.append("</cols>")
+        sb.append("<sheetData>")
+
+        buildSheetHeaderRows(
+            sb,
+            title = "${companyName.uppercase()} • ОБЩАЯ БУХГАЛТЕРСКАЯ СВОДКА",
+            subtitle = "Фирма: $companyName • Составил: $responsiblePerson • Дата выгрузки: $todayStr",
+            headers = listOf("Показатель", "Значение", "Пояснение")
+        )
+
+        // Row 4: Workers count
+        sb.append("""<row r="4" ht="22" customHeight="1">""")
+        appendTextCell(sb, "A4", 18, "Общее количество работников")
+        appendIntCell(sb, "B4", 20, snapshot.workersCount)
+        appendTextCell(sb, "C4", 4, "Активных в табеле: ${snapshot.activeWorkersCount}")
+        sb.append("</row>")
+
+        // Row 5: Total hours
+        sb.append("""<row r="5" ht="22" customHeight="1">""")
+        appendTextCell(sb, "A5", 18, "Отработано часов за всё время")
+        appendNumCell(sb, "B5", 19, snapshot.totalHoursAllTime)
+        appendTextCell(sb, "C5", 4, "Сумма часов по всем месяцам и работникам")
+        sb.append("</row>")
+
+        // Row 6: Earned total
+        sb.append("""<row r="6" ht="22" customHeight="1">""")
+        appendTextCell(sb, "A6", 18, "Заработано за всё время (zł)")
+        appendNumCell(sb, "B6", 19, snapshot.totalEarnedAllTime)
+        appendTextCell(sb, "C6", 4, "Часы × ставка на дату работы (по истории ставок)")
+        sb.append("</row>")
+
+        // Row 7: Advances total
+        sb.append("""<row r="7" ht="22" customHeight="1">""")
+        appendTextCell(sb, "A7", 18, "Выдано авансами (zł)")
+        appendNumCell(sb, "B7", 19, snapshot.totalAdvancesAllTime)
+        appendTextCell(sb, "C7", 4, "Все выданные авансы из журнала операций")
+        sb.append("</row>")
+
+        // Row 8: Final salaries total
+        sb.append("""<row r="8" ht="22" customHeight="1">""")
+        appendTextCell(sb, "A8", 18, "Выплачено зарплатой (zł)")
+        appendNumCell(sb, "B8", 19, snapshot.totalSalaryPaidAllTime)
+        appendTextCell(sb, "C8", 4, "Окончательные расчёты с работниками")
+        sb.append("</row>")
+
+        // Row 9: Remaining balance formula = B6 - B7 - B8
+        val balStyle = balanceStyleIndex(snapshot.totalBalanceToPay)
+        sb.append("""<row r="9" ht="24" customHeight="1">""")
+        appendTextCell(sb, "A9", 18, "Осталось выплатить (zł)")
+        appendFormulaCell(sb, "B9", balStyle, "B6-B7-B8", snapshot.totalBalanceToPay)
+        appendTextCell(sb, "C9", 4, "Заработок − Авансы − Окончательные выплаты")
+        sb.append("</row>")
+
+        // Row 10: Unverified rate check notice
+        val checkStyle = if (snapshot.workersNeedingRateCheck > 0) 14 else 11
+        sb.append("""<row r="10" ht="22" customHeight="1">""")
+        appendTextCell(sb, "A10", 18, "Проверка истории ставок")
+        appendIntCell(sb, "B10", checkStyle, snapshot.workersNeedingRateCheck)
+        appendTextCell(
+            sb,
+            "C10",
+            4,
+            if (snapshot.workersNeedingRateCheck > 0)
+                "Работников с неподтверждённой ставкой за прошлые часы"
+            else
+                "Все отработанные часы покрыты историей ставок"
+        )
+        sb.append("</row>")
+
+        sb.append("""<row r="12" ht="18" customHeight="1">""")
+        appendTextCell(sb, "A12", 21, "Примечание: книга сформирована автоматически из актуальных данных приложения DreamHaus.")
+        sb.append("</row>")
+
+        sb.append("</sheetData>")
+        sb.append("""<mergeCells count="3"><mergeCell ref="A1:C1"/><mergeCell ref="A2:C2"/><mergeCell ref="A12:C12"/></mergeCells>""")
+        sb.append("</worksheet>")
+        return sb.toString()
+    }
+
+    private fun buildSheet02OperationsXml(
+        snapshot: AllTimeAccountingSnapshot,
+        companyName: String,
+        responsiblePerson: String
+    ): String {
+        val todayStr = LocalDate.now().format(DateTimeFormatter.ofPattern("dd.MM.yyyy"))
+        val opsChrono = snapshot.allOperations.sortedWith(compareBy({ it.parsedDate }, { it.id }))
+
+        val sb = StringBuilder()
+        sb.append("""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""")
+        sb.append("""<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">""")
+        sb.append("""<sheetViews><sheetView workbookViewId="0"><pane ySplit="3" topLeftCell="A4" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>""")
+        sb.append("<cols>")
+        sb.append("""<col min="1" max="1" width="6" customWidth="1"/>""")
+        sb.append("""<col min="2" max="2" width="14" customWidth="1"/>""")
+        sb.append("""<col min="3" max="3" width="20" customWidth="1"/>""")
+        sb.append("""<col min="4" max="4" width="28" customWidth="1"/>""")
+        sb.append("""<col min="5" max="5" width="16" customWidth="1"/>""")
+        sb.append("""<col min="6" max="6" width="16" customWidth="1"/>""")
+        sb.append("""<col min="7" max="7" width="34" customWidth="1"/>""")
+        sb.append("</cols>")
+        sb.append("<sheetData>")
+
+        buildSheetHeaderRows(
+            sb,
+            title = "${companyName.uppercase()} • ВСЕ ФИНАНСОВЫЕ ОПЕРАЦИИ",
+            subtitle = "Авансы и окончательные выплаты зарплаты • Составил: $responsiblePerson • $todayStr",
+            headers = listOf("№", "Дата", "Тип операции", "Работник", "Сумма (zł)", "Способ оплаты", "Комментарий")
+        )
+
+        opsChrono.forEachIndexed { idx, op ->
+            val r = 4 + idx
+            val typeStyle = if (op.type == FinancialOperationType.SALARY) 12 else 13
+            sb.append("""<row r="$r" ht="20" customHeight="1">""")
+            appendIntCell(sb, "A$r", 5, idx + 1)
+            appendTextCell(sb, "B$r", 5, op.date)
+            appendTextCell(sb, "C$r", typeStyle, op.type.labelRu)
+            appendTextCell(sb, "D$r", 4, op.workerName)
+            appendNumCell(sb, "E$r", 6, op.amount)
+            appendTextCell(sb, "F$r", 5, op.paymentMethod)
+            appendTextCell(sb, "G$r", 4, op.comment)
+            sb.append("</row>")
+        }
+
+        val totalRow = 4 + opsChrono.size
+        val sumAmount = opsChrono.sumOf { it.amount }
+        sb.append("""<row r="$totalRow" ht="22" customHeight="1">""")
+        appendTextCell(sb, "A$totalRow", 8, "")
+        appendTextCell(sb, "B$totalRow", 8, "")
+        appendTextCell(sb, "C$totalRow", 8, "")
+        appendTextCell(sb, "D$totalRow", 8, "ИТОГО ВЫПЛАЧЕНО / RAZEM")
+        if (opsChrono.isNotEmpty()) {
+            appendFormulaCell(sb, "E$totalRow", 9, "SUM(E4:E${totalRow - 1})", sumAmount)
+        } else {
+            appendNumCell(sb, "E$totalRow", 9, 0.0)
+        }
+        appendTextCell(sb, "F$totalRow", 8, "")
+        appendTextCell(sb, "G$totalRow", 8, "Операций: ${opsChrono.size}")
+        sb.append("</row>")
+
+        sb.append("</sheetData>")
+        sb.append("""<mergeCells count="2"><mergeCell ref="A1:G1"/><mergeCell ref="A2:G2"/></mergeCells>""")
+        sb.append("</worksheet>")
+        return sb.toString()
+    }
+
+    private fun buildSheet03WorkersPayrollXml(
+        snapshot: AllTimeAccountingSnapshot,
+        companyName: String,
+        responsiblePerson: String
+    ): String {
+        val todayStr = LocalDate.now().format(DateTimeFormatter.ofPattern("dd.MM.yyyy"))
+        val rows = snapshot.workerPayrolls
+
+        val sb = StringBuilder()
+        sb.append("""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""")
+        sb.append("""<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">""")
+        sb.append("""<sheetViews><sheetView workbookViewId="0"><pane ySplit="3" topLeftCell="A4" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>""")
+        sb.append("<cols>")
+        sb.append("""<col min="1" max="1" width="6" customWidth="1"/>""")
+        sb.append("""<col min="2" max="2" width="26" customWidth="1"/>""")
+        sb.append("""<col min="3" max="3" width="22" customWidth="1"/>""")
+        sb.append("""<col min="4" max="4" width="12" customWidth="1"/>""")
+        sb.append("""<col min="5" max="5" width="14" customWidth="1"/>""")
+        sb.append("""<col min="6" max="6" width="20" customWidth="1"/>""")
+        sb.append("""<col min="7" max="7" width="16" customWidth="1"/>""")
+        sb.append("""<col min="8" max="8" width="16" customWidth="1"/>""")
+        sb.append("""<col min="9" max="9" width="20" customWidth="1"/>""")
+        sb.append("""<col min="10" max="10" width="18" customWidth="1"/>""")
+        sb.append("""<col min="11" max="11" width="32" customWidth="1"/>""")
+        sb.append("</cols>")
+        sb.append("<sheetData>")
+
+        buildSheetHeaderRows(
+            sb,
+            title = "${companyName.uppercase()} • РАСЧЁТ ПО РАБОТНИКАМ (ЗА ВСЁ ВРЕМЯ)",
+            subtitle = "Заработок, авансы, окончательные выплаты и остаток • Составил: $responsiblePerson • $todayStr",
+            headers = listOf(
+                "№",
+                "Работник",
+                "Должность",
+                "Статус",
+                "Часы",
+                "Ставка (zł/ч)",
+                "Заработано (zł)",
+                "Авансы (zł)",
+                "Окончательные выплаты (zł)",
+                "Остаток / Долг (zł)",
+                "История ставок"
+            )
+        )
+
+        rows.forEachIndexed { idx, w ->
+            val r = 4 + idx
+            val statusStyle = if (w.worker.isActive) 11 else 5
+            val rateNoteStyle = when (w.rateStatus) {
+                RateResolutionStatus.CONFIRMED_HISTORY -> 11
+                RateResolutionStatus.UNVERIFIED_CURRENT,
+                RateResolutionStatus.PARTIAL_MISSING_HISTORY -> 14
+                RateResolutionStatus.NO_HOURS -> 5
+            }
+            val balStyle = balanceStyleIndex(w.balanceToPay)
+
+            sb.append("""<row r="$r" ht="20" customHeight="1">""")
+            appendIntCell(sb, "A$r", 5, idx + 1)
+            appendTextCell(sb, "B$r", 4, w.worker.fullName)
+            appendTextCell(sb, "C$r", 4, w.worker.position.ifBlank { "—" })
+            appendTextCell(sb, "D$r", statusStyle, if (w.worker.isActive) "Активен" else "Архив")
+            appendNumCell(sb, "E$r", 6, w.totalHours)
+            appendTextCell(sb, "F$r", 5, w.effectiveRateLabel)
+            appendNumCell(sb, "G$r", 6, w.earnedTotal)
+            appendNumCell(sb, "H$r", 6, w.advancesTotal)
+            appendNumCell(sb, "I$r", 6, w.salaryPaidTotal)
+            appendFormulaCell(sb, "J$r", balStyle, "G$r-H$r-I$r", w.balanceToPay)
+            appendTextCell(sb, "K$r", rateNoteStyle, w.rateStatus.labelRu)
+            sb.append("</row>")
+        }
+
+        val totalRow = 4 + rows.size
+        sb.append("""<row r="$totalRow" ht="22" customHeight="1">""")
+        appendTextCell(sb, "A$totalRow", 8, "")
+        appendTextCell(sb, "B$totalRow", 8, "ИТОГО / RAZEM")
+        appendTextCell(sb, "C$totalRow", 8, "")
+        appendTextCell(sb, "D$totalRow", 8, "")
+        if (rows.isNotEmpty()) {
+            val endRow = totalRow - 1
+            appendFormulaCell(sb, "E$totalRow", 9, "SUM(E4:E$endRow)", snapshot.totalHoursAllTime)
+            appendTextCell(sb, "F$totalRow", 8, "")
+            appendFormulaCell(sb, "G$totalRow", 9, "SUM(G4:G$endRow)", snapshot.totalEarnedAllTime)
+            appendFormulaCell(sb, "H$totalRow", 9, "SUM(H4:H$endRow)", snapshot.totalAdvancesAllTime)
+            appendFormulaCell(sb, "I$totalRow", 9, "SUM(I4:I$endRow)", snapshot.totalSalaryPaidAllTime)
+            appendFormulaCell(sb, "J$totalRow", 9, "SUM(J4:J$endRow)", snapshot.totalBalanceToPay)
+        } else {
+            appendNumCell(sb, "E$totalRow", 9, 0.0)
+            appendTextCell(sb, "F$totalRow", 8, "")
+            appendNumCell(sb, "G$totalRow", 9, 0.0)
+            appendNumCell(sb, "H$totalRow", 9, 0.0)
+            appendNumCell(sb, "I$totalRow", 9, 0.0)
+            appendNumCell(sb, "J$totalRow", 9, 0.0)
+        }
+        appendTextCell(sb, "K$totalRow", 8, "")
+        sb.append("</row>")
+
+        sb.append("</sheetData>")
+        sb.append("""<mergeCells count="2"><mergeCell ref="A1:K1"/><mergeCell ref="A2:K2"/></mergeCells>""")
+        sb.append("</worksheet>")
+        return sb.toString()
+    }
+
+    private fun buildSheet04MonthlySummaryXml(
+        snapshot: AllTimeAccountingSnapshot,
+        companyName: String,
+        responsiblePerson: String
+    ): String {
+        val todayStr = LocalDate.now().format(DateTimeFormatter.ofPattern("dd.MM.yyyy"))
+        val rows = snapshot.monthlySummaries
+
+        val sb = StringBuilder()
+        sb.append("""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""")
+        sb.append("""<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">""")
+        sb.append("""<sheetViews><sheetView workbookViewId="0"><pane ySplit="3" topLeftCell="A4" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>""")
+        sb.append("<cols>")
+        sb.append("""<col min="1" max="1" width="6" customWidth="1"/>""")
+        sb.append("""<col min="2" max="2" width="10" customWidth="1"/>""")
+        sb.append("""<col min="3" max="3" width="26" customWidth="1"/>""")
+        sb.append("""<col min="4" max="4" width="16" customWidth="1"/>""")
+        sb.append("""<col min="5" max="5" width="18" customWidth="1"/>""")
+        sb.append("""<col min="6" max="6" width="18" customWidth="1"/>""")
+        sb.append("""<col min="7" max="7" width="16" customWidth="1"/>""")
+        sb.append("""<col min="8" max="8" width="20" customWidth="1"/>""")
+        sb.append("""<col min="9" max="9" width="22" customWidth="1"/>""")
+        sb.append("</cols>")
+        sb.append("<sheetData>")
+
+        buildSheetHeaderRows(
+            sb,
+            title = "${companyName.uppercase()} • ПОМЕСЯЧНАЯ ФИНАНСОВАЯ СВОДКА",
+            subtitle = "Итоги за каждый месяц и год • Составил: $responsiblePerson • $todayStr",
+            headers = listOf(
+                "№",
+                "Год",
+                "Месяц",
+                "Работников",
+                "Отработано часов",
+                "Начислено (zł)",
+                "Авансы (zł)",
+                "Оконч. выплаты (zł)",
+                "Сальдо месяца (zł)"
+            )
+        )
+
+        rows.forEachIndexed { idx, m ->
+            val r = 4 + idx
+            val balStyle = balanceStyleIndex(m.balanceDelta)
+            sb.append("""<row r="$r" ht="20" customHeight="1">""")
+            appendIntCell(sb, "A$r", 5, idx + 1)
+            appendIntCell(sb, "B$r", 5, m.year)
+            appendTextCell(sb, "C$r", 4, m.monthTitleRuPl)
+            appendIntCell(sb, "D$r", 7, m.activeWorkersCount)
+            appendNumCell(sb, "E$r", 6, m.totalHours)
+            appendNumCell(sb, "F$r", 6, m.earnedTotal)
+            appendNumCell(sb, "G$r", 6, m.advancesTotal)
+            appendNumCell(sb, "H$r", 6, m.salaryPaidTotal)
+            appendFormulaCell(sb, "I$r", balStyle, "F$r-G$r-H$r", m.balanceDelta)
+            sb.append("</row>")
+        }
+
+        val totalRow = 4 + rows.size
+        sb.append("""<row r="$totalRow" ht="22" customHeight="1">""")
+        appendTextCell(sb, "A$totalRow", 8, "")
+        appendTextCell(sb, "B$totalRow", 8, "")
+        appendTextCell(sb, "C$totalRow", 8, "ИТОГО ЗА ВСЁ ВРЕМЯ")
+        appendTextCell(sb, "D$totalRow", 8, "")
+        if (rows.isNotEmpty()) {
+            val endRow = totalRow - 1
+            appendFormulaCell(sb, "E$totalRow", 9, "SUM(E4:E$endRow)", snapshot.totalHoursAllTime)
+            appendFormulaCell(sb, "F$totalRow", 9, "SUM(F4:F$endRow)", snapshot.totalEarnedAllTime)
+            appendFormulaCell(sb, "G$totalRow", 9, "SUM(G4:G$endRow)", snapshot.totalAdvancesAllTime)
+            appendFormulaCell(sb, "H$totalRow", 9, "SUM(H4:H$endRow)", snapshot.totalSalaryPaidAllTime)
+            appendFormulaCell(sb, "I$totalRow", 9, "SUM(I4:I$endRow)", snapshot.totalBalanceToPay)
+        } else {
+            appendNumCell(sb, "E$totalRow", 9, 0.0)
+            appendNumCell(sb, "F$totalRow", 9, 0.0)
+            appendNumCell(sb, "G$totalRow", 9, 0.0)
+            appendNumCell(sb, "H$totalRow", 9, 0.0)
+            appendNumCell(sb, "I$totalRow", 9, 0.0)
+        }
+        sb.append("</row>")
+
+        sb.append("</sheetData>")
+        sb.append("""<mergeCells count="2"><mergeCell ref="A1:I1"/><mergeCell ref="A2:I2"/></mergeCells>""")
+        sb.append("</worksheet>")
+        return sb.toString()
+    }
+
+    private fun buildSheet05WorkingHoursXml(
+        snapshot: AllTimeAccountingSnapshot,
+        companyName: String,
+        responsiblePerson: String
+    ): String {
+        val todayStr = LocalDate.now().format(DateTimeFormatter.ofPattern("dd.MM.yyyy"))
+        val rows = snapshot.workerMonthlyHours
+
+        val sb = StringBuilder()
+        sb.append("""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""")
+        sb.append("""<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">""")
+        sb.append("""<sheetViews><sheetView workbookViewId="0"><pane ySplit="3" topLeftCell="A4" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>""")
+        sb.append("<cols>")
+        sb.append("""<col min="1" max="1" width="6" customWidth="1"/>""")
+        sb.append("""<col min="2" max="2" width="10" customWidth="1"/>""")
+        sb.append("""<col min="3" max="3" width="24" customWidth="1"/>""")
+        sb.append("""<col min="4" max="4" width="26" customWidth="1"/>""")
+        sb.append("""<col min="5" max="5" width="10" customWidth="1"/>""")
+        sb.append("""<col min="6" max="6" width="14" customWidth="1"/>""")
+        sb.append("""<col min="7" max="7" width="18" customWidth="1"/>""")
+        sb.append("""<col min="8" max="8" width="16" customWidth="1"/>""")
+        sb.append("""<col min="9" max="9" width="12" customWidth="1"/>""")
+        sb.append("""<col min="10" max="10" width="12" customWidth="1"/>""")
+        sb.append("""<col min="11" max="11" width="12" customWidth="1"/>""")
+        sb.append("""<col min="12" max="12" width="32" customWidth="1"/>""")
+        sb.append("</cols>")
+        sb.append("<sheetData>")
+
+        buildSheetHeaderRows(
+            sb,
+            title = "${companyName.uppercase()} • РАБОЧЕЕ ВРЕМЯ ПО МЕСЯЦАМ",
+            subtitle = "Подробный учёт часов и статусов по каждому работнику • Составил: $responsiblePerson • $todayStr",
+            headers = listOf(
+                "№",
+                "Год",
+                "Месяц",
+                "Работник",
+                "Дней",
+                "Часов",
+                "Ставка (zł/ч)",
+                "Начислено (zł)",
+                "Болезнь (Б)",
+                "Неявка (Н)",
+                "Отпуск (О)",
+                "Примечание"
+            )
+        )
+
+        rows.forEachIndexed { idx, row ->
+            val r = 4 + idx
+            sb.append("""<row r="$r" ht="20" customHeight="1">""")
+            appendIntCell(sb, "A$r", 5, idx + 1)
+            appendIntCell(sb, "B$r", 5, row.year)
+            appendTextCell(sb, "C$r", 4, row.monthTitleRuPl)
+            appendTextCell(sb, "D$r", 4, row.worker.fullName)
+            appendIntCell(sb, "E$r", 7, row.workedDays)
+            appendNumCell(sb, "F$r", 6, row.totalHours)
+            appendTextCell(sb, "G$r", 5, row.appliedRateLabel)
+            appendNumCell(sb, "H$r", 6, row.earnedTotal)
+            appendIntCell(sb, "I$r", if (row.sickDays > 0) 13 else 7, row.sickDays)
+            appendIntCell(sb, "J$r", if (row.absentDays > 0) 14 else 7, row.absentDays)
+            appendIntCell(sb, "K$r", if (row.vacationDays > 0) 12 else 7, row.vacationDays)
+            appendTextCell(sb, "L$r", if (row.note.isNotEmpty()) 14 else 4, row.note)
+            sb.append("</row>")
+        }
+
+        val totalRow = 4 + rows.size
+        val sumDays = rows.sumOf { it.workedDays }
+        val sumSick = rows.sumOf { it.sickDays }
+        val sumAbsent = rows.sumOf { it.absentDays }
+        val sumVacation = rows.sumOf { it.vacationDays }
+
+        sb.append("""<row r="$totalRow" ht="22" customHeight="1">""")
+        appendTextCell(sb, "A$totalRow", 8, "")
+        appendTextCell(sb, "B$totalRow", 8, "")
+        appendTextCell(sb, "C$totalRow", 8, "")
+        appendTextCell(sb, "D$totalRow", 8, "ИТОГО / RAZEM")
+        if (rows.isNotEmpty()) {
+            val endRow = totalRow - 1
+            appendFormulaCell(sb, "E$totalRow", 10, "SUM(E4:E$endRow)", sumDays.toDouble())
+            appendFormulaCell(sb, "F$totalRow", 9, "SUM(F4:F$endRow)", snapshot.totalHoursAllTime)
+            appendTextCell(sb, "G$totalRow", 8, "")
+            appendFormulaCell(sb, "H$totalRow", 9, "SUM(H4:H$endRow)", snapshot.totalEarnedAllTime)
+            appendFormulaCell(sb, "I$totalRow", 10, "SUM(I4:I$endRow)", sumSick.toDouble())
+            appendFormulaCell(sb, "J$totalRow", 10, "SUM(J4:J$endRow)", sumAbsent.toDouble())
+            appendFormulaCell(sb, "K$totalRow", 10, "SUM(K4:K$endRow)", sumVacation.toDouble())
+        } else {
+            appendIntCell(sb, "E$totalRow", 10, 0)
+            appendNumCell(sb, "F$totalRow", 9, 0.0)
+            appendTextCell(sb, "G$totalRow", 8, "")
+            appendNumCell(sb, "H$totalRow", 9, 0.0)
+            appendIntCell(sb, "I$totalRow", 10, 0)
+            appendIntCell(sb, "J$totalRow", 10, 0)
+            appendIntCell(sb, "K$totalRow", 10, 0)
+        }
+        appendTextCell(sb, "L$totalRow", 8, "")
+        sb.append("</row>")
+
+        sb.append("</sheetData>")
+        sb.append("""<mergeCells count="2"><mergeCell ref="A1:L1"/><mergeCell ref="A2:L2"/></mergeCells>""")
         sb.append("</worksheet>")
         return sb.toString()
     }

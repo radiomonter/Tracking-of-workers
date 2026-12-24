@@ -10,6 +10,7 @@ import com.google.android.gms.auth.api.signin.GoogleSignInOptions
 import com.google.android.gms.common.api.Scope
 import com.workertracking.app.data.TimesheetStorage
 import com.workertracking.app.excel.ExcelManager
+import com.workertracking.app.model.AccountingCalculator
 import com.workertracking.app.model.MonthInfo
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -344,6 +345,24 @@ class GoogleDriveSyncManager(private val context: Context) {
                 responsiblePerson = settings.responsiblePerson
             )
             uploadOrUpdateFile(token, folderId, registryFile.name, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", registryFile.readBytes())
+            uploadedCount++
+
+            // 2.3b Upload Full Accounting Workbook (Buhgalteria_DreamHaus.xlsx)
+            val salaryPayments = storage.getSalaryPayments()
+            val rateHistory = storage.getRateHistory()
+            val accountingSnapshot = AccountingCalculator.calculateAllTime(
+                workers = workers,
+                attendance = attendance,
+                advances = advances,
+                salaryPayments = salaryPayments,
+                rateHistory = rateHistory
+            )
+            val accountingFile = excelManager.exportFullAccountingWorkbook(
+                snapshot = accountingSnapshot,
+                companyName = settings.companyName,
+                responsiblePerson = settings.responsiblePerson
+            )
+            uploadOrUpdateFile(token, folderId, accountingFile.name, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", accountingFile.readBytes())
             uploadedCount++
 
             // 2.4 Upload Accounting Statements as .txt

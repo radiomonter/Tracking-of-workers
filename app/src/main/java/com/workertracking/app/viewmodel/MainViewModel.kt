@@ -6,14 +6,18 @@ import androidx.lifecycle.viewModelScope
 import com.workertracking.app.data.AppSettings
 import com.workertracking.app.data.TimesheetStorage
 import com.workertracking.app.excel.ExcelManager
+import com.workertracking.app.model.AccountingCalculator
 import com.workertracking.app.model.AdvancePayment
+import com.workertracking.app.model.AllTimeAccountingSnapshot
 import com.workertracking.app.model.AttendanceEntry
 import com.workertracking.app.model.AttendanceStatus
 import com.workertracking.app.model.DateAdvanceGroup
 import com.workertracking.app.model.MonthInfo
+import com.workertracking.app.model.SalaryPayment
 import com.workertracking.app.model.Worker
 import com.workertracking.app.model.WorkerMonthSummary
 import com.workertracking.app.model.WorkerPayrollSummary
+import com.workertracking.app.model.WorkerRateHistory
 import com.workertracking.app.sync.GoogleDriveSyncManager
 import com.workertracking.app.sync.SyncStatus
 import kotlinx.coroutines.Dispatchers
@@ -53,6 +57,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _advances = MutableStateFlow<List<AdvancePayment>>(emptyList())
     val advances: StateFlow<List<AdvancePayment>> = _advances.asStateFlow()
+
+    private val _salaryPayments = MutableStateFlow<List<SalaryPayment>>(emptyList())
+    val salaryPayments: StateFlow<List<SalaryPayment>> = _salaryPayments.asStateFlow()
+
+    private val _rateHistory = MutableStateFlow<List<WorkerRateHistory>>(emptyList())
+    val rateHistory: StateFlow<List<WorkerRateHistory>> = _rateHistory.asStateFlow()
 
     private val _searchQuery = MutableStateFlow("")
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
@@ -146,6 +156,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }.stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
 
+    val allTimeAccounting: StateFlow<AllTimeAccountingSnapshot> = combine(
+        _workers, _attendance, _advances, _salaryPayments, _rateHistory
+    ) { wList, aList, advList, salList, rateList ->
+        AccountingCalculator.calculateAllTime(
+            workers = wList,
+            attendance = aList,
+            advances = advList,
+            salaryPayments = salList,
+            rateHistory = rateList
+        )
+    }.stateIn(viewModelScope, SharingStarted.Lazily, AllTimeAccountingSnapshot())
+
     init {
         loadData()
     }
@@ -155,6 +177,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _workers.value = storage.getWorkers()
             _attendance.value = storage.getAttendance()
             _advances.value = storage.getAdvances()
+            _salaryPayments.value = storage.getSalaryPayments()
+            _rateHistory.value = storage.getRateHistory()
             _appSettings.value = storage.getSettings()
         }
     }
@@ -242,6 +266,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
             currentList.add(newWorker)
             storage.saveWorkers(currentList)
+            if (hourlyRate > 0) {
+                storage.addOrUpdateRateHistory(
+                    WorkerRateHistory(
+                        id = System.currentTimeMillis(),
+                        workerId = newWorker.id,
+                        rate = hourlyRate,
+                        effectiveFrom = "01.01.2020",
+                        note = "Начальная ставка"
+                    )
+                )
+                _rateHistory.value = storage.getRateHistory()
+            }
             _workers.value = storage.getWorkers()
             _operationStatus.value = "Сотрудник $fullName добавлен"
         }
@@ -249,8 +285,39 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updateWorker(worker: Worker) {
         viewModelScope.launch(Dispatchers.IO) {
+            val oldWorker = _workers.value.firstOrNull { it.id == worker.id }
             val list = _workers.value.map { if (it.id == worker.id) worker else it }
             storage.saveWorkers(list)
+
+            // Preserve rate history when hourly rate changes so past hours are never recalculated retroactively
+            if (oldWorker != null && oldWorker.hourlyRate != worker.hourlyRate && worker.hourlyRate > 0) {
+                val existingHistory = storage.getRateHistory().filter { it.workerId == worker.id }
+                val todayStr = java.time.LocalDate.now().format(
+                    java.time.format.DateTimeFormatter.ofPattern("dd.MM.yyyy")
+                )
+                if (existingHistory.isEmpty() && oldWorker.hourlyRate > 0) {
+                    storage.addOrUpdateRateHistory(
+                        WorkerRateHistory(
+                            id = System.currentTimeMillis(),
+                            workerId = worker.id,
+                            rate = oldWorker.hourlyRate,
+                            effectiveFrom = "01.01.2020",
+                            note = "Предыдущая ставка (автосохранение)"
+                        )
+                    )
+                }
+                storage.addOrUpdateRateHistory(
+                    WorkerRateHistory(
+                        id = System.currentTimeMillis() + 1,
+                        workerId = worker.id,
+                        rate = worker.hourlyRate,
+                        effectiveFrom = todayStr,
+                        note = "Изменение ставки в карточке"
+                    )
+                )
+                _rateHistory.value = storage.getRateHistory()
+            }
+
             _workers.value = storage.getWorkers()
             _operationStatus.value = "Данные сотрудника обновлены"
         }
@@ -337,8 +404,197 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _workers.value = storage.getWorkers()
             _attendance.value = storage.getAttendance()
             _advances.value = storage.getAdvances()
+            _salaryPayments.value = storage.getSalaryPayments()
+            _rateHistory.value = storage.getRateHistory()
             _currentMonth.value = MonthInfo(2026, 10)
             _operationStatus.value = "Данные восстановлены из шаблона (Октябрь 2026)"
+        }
+    }
+
+    // ==========================================
+    // FINAL SALARY PAYMENTS & RATE HISTORY
+    // ==========================================
+
+    fun addSalaryPayment(
+        workerId: Long,
+        workerName: String,
+        date: String,
+        amount: Double,
+        periodYear: Int? = null,
+        periodMonth: Int? = null,
+        paymentMethod: String = "Наличные",
+        comment: String = ""
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val payment = SalaryPayment(
+                id = System.currentTimeMillis(),
+                workerId = workerId,
+                workerName = workerName,
+                date = date,
+                amount = amount,
+                currency = "zł",
+                periodYear = periodYear,
+                periodMonth = periodMonth,
+                comment = comment,
+                paymentMethod = paymentMethod
+            )
+            storage.addSalaryPayment(payment)
+            _salaryPayments.value = storage.getSalaryPayments()
+            val amtStr = AccountingCalculator.formatNumber(amount)
+            _operationStatus.value = "Окончательная выплата для $workerName ($amtStr zł) сохранена"
+        }
+    }
+
+    fun deleteSalaryPayment(id: Long) {
+        viewModelScope.launch(Dispatchers.IO) {
+            storage.deleteSalaryPayment(id)
+            _salaryPayments.value = storage.getSalaryPayments()
+            _operationStatus.value = "Запись о выплате зарплаты удалена"
+        }
+    }
+
+    fun addOrUpdateRateHistory(
+        workerId: Long,
+        rate: Double,
+        effectiveFrom: String,
+        note: String = "",
+        existingId: Long? = null
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val record = WorkerRateHistory(
+                id = existingId ?: System.currentTimeMillis(),
+                workerId = workerId,
+                rate = rate,
+                effectiveFrom = effectiveFrom,
+                note = note.ifBlank { "Ставка с $effectiveFrom" }
+            )
+            storage.addOrUpdateRateHistory(record)
+            _rateHistory.value = storage.getRateHistory()
+
+            // If this is the latest effective rate for the worker, keep card hourlyRate in sync
+            val workerLatestRate = _rateHistory.value
+                .filter { it.workerId == workerId && it.parsedEffectiveDate != null }
+                .maxWithOrNull(compareBy<WorkerRateHistory> { it.parsedEffectiveDate }.thenBy { it.id })
+            if (workerLatestRate != null) {
+                val updatedWorkers = _workers.value.map { w ->
+                    if (w.id == workerId && w.hourlyRate != workerLatestRate.rate) {
+                        w.copy(hourlyRate = workerLatestRate.rate)
+                    } else w
+                }
+                storage.saveWorkers(updatedWorkers)
+                _workers.value = storage.getWorkers()
+            }
+
+            _operationStatus.value = "Ставка ${AccountingCalculator.formatNumber(rate)} zł/ч с $effectiveFrom сохранена"
+        }
+    }
+
+    fun deleteRateHistory(id: Long) {
+        viewModelScope.launch(Dispatchers.IO) {
+            storage.deleteRateHistory(id)
+            _rateHistory.value = storage.getRateHistory()
+            _operationStatus.value = "Запись из истории ставок удалена"
+        }
+    }
+
+    fun confirmCurrentRateForWorker(workerId: Long) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val worker = _workers.value.firstOrNull { it.id == workerId } ?: return@launch
+            if (worker.hourlyRate <= 0) {
+                _operationStatus.value = "Укажите ставку для ${worker.fullName} перед подтверждением"
+                return@launch
+            }
+            val earliestDateStr = findEarliestAttendanceDateStr(workerId) ?: "01.01.2020"
+            storage.addOrUpdateRateHistory(
+                WorkerRateHistory(
+                    id = System.currentTimeMillis(),
+                    workerId = workerId,
+                    rate = worker.hourlyRate,
+                    effectiveFrom = earliestDateStr,
+                    note = "Подтверждено по текущей ставке"
+                )
+            )
+            _rateHistory.value = storage.getRateHistory()
+            _operationStatus.value = "Ставка ${AccountingCalculator.formatNumber(worker.hourlyRate)} zł/ч подтверждена для ${worker.fullName}"
+        }
+    }
+
+    fun confirmAllUnverifiedRates() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val snapshot = AccountingCalculator.calculateAllTime(
+                workers = _workers.value,
+                attendance = _attendance.value,
+                advances = _advances.value,
+                salaryPayments = _salaryPayments.value,
+                rateHistory = _rateHistory.value
+            )
+            var confirmedCount = 0
+            val baseTime = System.currentTimeMillis()
+            snapshot.workerPayrolls.forEachIndexed { idx, summary ->
+                if (summary.uncoveredHours > 0 && summary.worker.hourlyRate > 0) {
+                    val effDate = summary.earliestMissingDate
+                        ?: findEarliestAttendanceDateStr(summary.worker.id)
+                        ?: "01.01.2020"
+                    storage.addOrUpdateRateHistory(
+                        WorkerRateHistory(
+                            id = baseTime + idx,
+                            workerId = summary.worker.id,
+                            rate = summary.worker.hourlyRate,
+                            effectiveFrom = effDate,
+                            note = "Подтверждено по текущей ставке"
+                        )
+                    )
+                    confirmedCount++
+                }
+            }
+            _rateHistory.value = storage.getRateHistory()
+            _operationStatus.value = if (confirmedCount > 0) {
+                "Подтверждены текущие ставки для $confirmedCount работников"
+            } else {
+                "Нет работников с неподтверждённой ставкой"
+            }
+        }
+    }
+
+    private fun findEarliestAttendanceDateStr(workerId: Long): String? {
+        val earliest = _attendance.value
+            .filter { it.workerId == workerId && it.hours != null && it.hours > 0 }
+            .mapNotNull {
+                try {
+                    java.time.LocalDate.of(it.year, it.month, it.day)
+                } catch (_: Exception) {
+                    null
+                }
+            }
+            .minOrNull() ?: return null
+        return earliest.format(java.time.format.DateTimeFormatter.ofPattern("dd.MM.yyyy"))
+    }
+
+    fun exportAllTimeAccountingExcel(onComplete: (File) -> Unit) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val settings = _appSettings.value
+                val snapshot = AccountingCalculator.calculateAllTime(
+                    workers = _workers.value,
+                    attendance = _attendance.value,
+                    advances = _advances.value,
+                    salaryPayments = _salaryPayments.value,
+                    rateHistory = _rateHistory.value
+                )
+                val file = excelManager.exportFullAccountingWorkbook(
+                    snapshot = snapshot,
+                    companyName = settings.companyName,
+                    responsiblePerson = settings.responsiblePerson
+                )
+                _lastExportedFile.value = file
+                _operationStatus.value = "Книга бухгалтерии создана: ${file.name}"
+                launch(Dispatchers.Main) {
+                    onComplete(file)
+                }
+            } catch (e: Exception) {
+                e.printStackTrace()
+                _operationStatus.value = "Ошибка создания Excel бухгалтерии: ${e.message}"
+            }
         }
     }
 
@@ -592,6 +848,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _workers.value = storage.getWorkers()
                 _attendance.value = storage.getAttendance()
                 _advances.value = storage.getAdvances()
+                _salaryPayments.value = storage.getSalaryPayments()
+                _rateHistory.value = storage.getRateHistory()
                 _appSettings.value = storage.getSettings()
 
                 val timeStr = java.time.LocalDateTime.now().format(

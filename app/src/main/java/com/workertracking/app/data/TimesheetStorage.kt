@@ -4,7 +4,9 @@ import android.content.Context
 import com.workertracking.app.model.AdvancePayment
 import com.workertracking.app.model.AttendanceEntry
 import com.workertracking.app.model.AttendanceStatus
+import com.workertracking.app.model.SalaryPayment
 import com.workertracking.app.model.Worker
+import com.workertracking.app.model.WorkerRateHistory
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -20,8 +22,12 @@ class TimesheetStorage(private val context: Context) {
     private val attendanceFile = File(context.filesDir, "attendance.json")
     private val settingsFile = File(context.filesDir, "settings.json")
     private val advancesFile = File(context.filesDir, "advances.json")
+    private val salaryPaymentsFile = File(context.filesDir, "salary_payments.json")
+    private val rateHistoryFile = File(context.filesDir, "rate_history.json")
+    private val backupsDir = File(context.filesDir, "backups")
 
     init {
+        createPreUpgradeSafetyBackupIfNeeded()
         if (!workersFile.exists()) {
             initDefaultData()
         }
@@ -30,6 +36,26 @@ class TimesheetStorage(private val context: Context) {
         }
         if (!settingsFile.exists()) {
             saveSettings(AppSettings())
+        }
+    }
+
+    /**
+     * Creates a one-time safety backup of pre-existing user data before accounting v2 features touch files.
+     */
+    @Synchronized
+    fun createPreUpgradeSafetyBackupIfNeeded(): File? {
+        return try {
+            val hasExistingData = workersFile.exists() || attendanceFile.exists() || advancesFile.exists()
+            if (!hasExistingData) return null
+            if (!backupsDir.exists()) backupsDir.mkdirs()
+            val safetyFile = File(backupsDir, "pre_accounting_v2_backup.json")
+            if (!safetyFile.exists()) {
+                safetyFile.writeText(exportFullBackupJson())
+            }
+            safetyFile
+        } catch (e: Exception) {
+            e.printStackTrace()
+            null
         }
     }
 
@@ -312,6 +338,19 @@ class TimesheetStorage(private val context: Context) {
         listOf(3, 17, 24, 31).forEach { addHours(5L, it, 5.0) }
 
         saveAttendance(entries)
+
+        val defaultRates = defaultWorkers
+            .filter { it.hourlyRate > 0 }
+            .mapIndexed { idx, w ->
+                WorkerRateHistory(
+                    id = 2000L + idx,
+                    workerId = w.id,
+                    rate = w.hourlyRate,
+                    effectiveFrom = "01.10.2026",
+                    note = "Базовая ставка шаблона"
+                )
+            }
+        saveRateHistory(defaultRates)
     }
 
     @Synchronized
@@ -406,13 +445,146 @@ class TimesheetStorage(private val context: Context) {
     }
 
     // ==========================================
+    // FINAL SALARY PAYMENTS (ОКОНЧАТЕЛЬНЫЕ ВЫПЛАТЫ ЗП)
+    // ==========================================
+
+    @Synchronized
+    fun getSalaryPayments(): List<SalaryPayment> {
+        if (!salaryPaymentsFile.exists()) return emptyList()
+        val list = mutableListOf<SalaryPayment>()
+        try {
+            val array = JSONArray(salaryPaymentsFile.readText())
+            for (i in 0 until array.length()) {
+                val obj = array.getJSONObject(i)
+                val pYear = if (obj.has("periodYear") && !obj.isNull("periodYear")) obj.getInt("periodYear") else null
+                val pMonth = if (obj.has("periodMonth") && !obj.isNull("periodMonth")) obj.getInt("periodMonth") else null
+                list.add(
+                    SalaryPayment(
+                        id = obj.optLong("id", System.currentTimeMillis() + i),
+                        workerId = obj.getLong("workerId"),
+                        workerName = obj.optString("workerName", ""),
+                        date = obj.optString("date", ""),
+                        amount = obj.optDouble("amount", 0.0),
+                        currency = obj.optString("currency", "zł"),
+                        periodYear = pYear,
+                        periodMonth = pMonth,
+                        comment = obj.optString("comment", ""),
+                        paymentMethod = obj.optString("paymentMethod", "Наличные")
+                    )
+                )
+            }
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+        return list.sortedWith(compareByDescending<SalaryPayment> { it.parsedDate }.thenByDescending { it.id })
+    }
+
+    @Synchronized
+    fun saveSalaryPayments(payments: List<SalaryPayment>) {
+        val array = JSONArray()
+        payments.forEach { p ->
+            val obj = JSONObject().apply {
+                put("id", p.id)
+                put("workerId", p.workerId)
+                put("workerName", p.workerName)
+                put("date", p.date)
+                put("amount", p.amount)
+                put("currency", p.currency)
+                if (p.periodYear != null) put("periodYear", p.periodYear)
+                if (p.periodMonth != null) put("periodMonth", p.periodMonth)
+                put("comment", p.comment)
+                put("paymentMethod", p.paymentMethod)
+            }
+            array.put(obj)
+        }
+        salaryPaymentsFile.writeText(array.toString(2))
+    }
+
+    @Synchronized
+    fun addSalaryPayment(payment: SalaryPayment) {
+        val all = getSalaryPayments().toMutableList()
+        all.add(0, payment)
+        saveSalaryPayments(all)
+    }
+
+    @Synchronized
+    fun deleteSalaryPayment(id: Long) {
+        val all = getSalaryPayments().filter { it.id != id }
+        saveSalaryPayments(all)
+    }
+
+    // ==========================================
+    // WORKER HOURLY RATE HISTORY (ИСТОРИЯ СТАВОК)
+    // ==========================================
+
+    @Synchronized
+    fun getRateHistory(): List<WorkerRateHistory> {
+        if (!rateHistoryFile.exists()) return emptyList()
+        val list = mutableListOf<WorkerRateHistory>()
+        try {
+            val array = JSONArray(rateHistoryFile.readText())
+            for (i in 0 until array.length()) {
+                val obj = array.getJSONObject(i)
+                list.add(
+                    WorkerRateHistory(
+                        id = obj.optLong("id", System.currentTimeMillis() + i),
+                        workerId = obj.getLong("workerId"),
+                        rate = obj.optDouble("rate", 0.0),
+                        effectiveFrom = obj.optString("effectiveFrom", ""),
+                        note = obj.optString("note", "")
+                    )
+                )
+            }
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+        return list.sortedWith(compareBy<WorkerRateHistory> { it.parsedEffectiveDate }.thenBy { it.id })
+    }
+
+    @Synchronized
+    fun saveRateHistory(records: List<WorkerRateHistory>) {
+        val array = JSONArray()
+        records.forEach { r ->
+            val obj = JSONObject().apply {
+                put("id", r.id)
+                put("workerId", r.workerId)
+                put("rate", r.rate)
+                put("effectiveFrom", r.effectiveFrom)
+                put("note", r.note)
+            }
+            array.put(obj)
+        }
+        rateHistoryFile.writeText(array.toString(2))
+    }
+
+    @Synchronized
+    fun addOrUpdateRateHistory(record: WorkerRateHistory) {
+        val all = getRateHistory().toMutableList()
+        val existingIdx = all.indexOfFirst { it.id == record.id }
+        if (existingIdx != -1) {
+            all[existingIdx] = record
+        } else {
+            // Avoid duplicate identical effectiveFrom for the same worker by replacing same-date record
+            all.removeAll { it.workerId == record.workerId && it.effectiveFrom == record.effectiveFrom }
+            all.add(record)
+        }
+        saveRateHistory(all)
+    }
+
+    @Synchronized
+    fun deleteRateHistory(id: Long) {
+        val all = getRateHistory().filter { it.id != id }
+        saveRateHistory(all)
+    }
+
+    // ==========================================
     // BACKUP / SYNC FULL DATABASE JSON
     // ==========================================
 
     @Synchronized
     fun exportFullBackupJson(): String {
         val obj = JSONObject()
-        obj.put("version", 1)
+        obj.put("version", 2)
         obj.put("timestamp", System.currentTimeMillis())
         val settings = getSettings()
         obj.put("companyName", settings.companyName)
@@ -425,6 +597,12 @@ class TimesheetStorage(private val context: Context) {
         }
         if (advancesFile.exists()) {
             obj.put("advances", JSONArray(advancesFile.readText()))
+        }
+        if (salaryPaymentsFile.exists()) {
+            obj.put("salaryPayments", JSONArray(salaryPaymentsFile.readText()))
+        }
+        if (rateHistoryFile.exists()) {
+            obj.put("rateHistory", JSONArray(rateHistoryFile.readText()))
         }
         return obj.toString(2)
     }
@@ -444,6 +622,12 @@ class TimesheetStorage(private val context: Context) {
             }
             if (obj.has("advances")) {
                 advancesFile.writeText(obj.getJSONArray("advances").toString(2))
+            }
+            if (obj.has("salaryPayments")) {
+                salaryPaymentsFile.writeText(obj.getJSONArray("salaryPayments").toString(2))
+            }
+            if (obj.has("rateHistory")) {
+                rateHistoryFile.writeText(obj.getJSONArray("rateHistory").toString(2))
             }
             true
         } catch (e: Exception) {
