@@ -182,15 +182,15 @@ private fun SummaryStatTile(
 ) {
     Surface(
         modifier = modifier,
-        color = bgColor.copy(alpha = 0.7f),
+        color = bgColor.copy(alpha = 0.92f),
         shape = RoundedCornerShape(10.dp)
     ) {
         Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)) {
             Text(
                 text = label,
-                fontSize = 10.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                fontWeight = FontWeight.Medium
+                fontSize = 11.sp,
+                color = Color(0xFF1E293B),
+                fontWeight = FontWeight.SemiBold
             )
             Text(
                 text = value,

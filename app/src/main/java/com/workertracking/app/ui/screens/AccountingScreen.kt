@@ -6,6 +6,9 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.widget.Toast
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -42,6 +45,7 @@ import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.Group
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Payments
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Search
@@ -91,6 +95,8 @@ import com.workertracking.app.ui.components.WorkerAllTimePayrollCard
 import com.workertracking.app.ui.theme.ColorAbsent
 import com.workertracking.app.ui.theme.ColorPresent
 import com.workertracking.app.ui.theme.ColorPresentBg
+import com.workertracking.app.ui.theme.ColorSick
+import com.workertracking.app.ui.theme.ColorSickBg
 import com.workertracking.app.ui.theme.PrimaryBlue
 import com.workertracking.app.viewmodel.MainViewModel
 import java.util.Calendar
@@ -112,6 +118,7 @@ fun AccountingScreen(viewModel: MainViewModel) {
     val operationStatus by viewModel.operationStatus.collectAsState()
 
     var selectedSubTab by remember { mutableStateOf(AccountingSubTab.PAYROLL) }
+    var isSummaryExpanded by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
     var operationTypeFilter by remember { mutableStateOf<FinancialOperationType?>(null) }
 
@@ -182,24 +189,65 @@ fun AccountingScreen(viewModel: MainViewModel) {
                 .padding(padding)
                 .padding(horizontal = 16.dp, vertical = 10.dp)
         ) {
-            // Header
+            // Compact Collapsible Header Bar
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "Бухгалтерия • ${settings.companyName}",
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Text(
-                        text = "Работников: ${accountingSnapshot.workersCount} • Операций: ${accountingSnapshot.allOperations.size}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                Surface(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable { isSummaryExpanded = !isSummaryExpanded },
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    text = "Сводка",
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                if (accountingSnapshot.workersNeedingRateCheck > 0) {
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Surface(
+                                        color = ColorSickBg,
+                                        shape = RoundedCornerShape(6.dp)
+                                    ) {
+                                        Text(
+                                            text = "!",
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = ColorSick,
+                                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                        )
+                                    }
+                                }
+                            }
+                            Text(
+                                text = "Остаток: ${AccountingCalculator.formatNumber(accountingSnapshot.totalBalanceToPay)} zł",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = ColorPresent
+                            )
+                        }
+                        Icon(
+                            imageVector = if (isSummaryExpanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
+                            contentDescription = if (isSummaryExpanded) "Свернуть сводку" else "Развернуть сводку",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
                 }
+
+                Spacer(modifier = Modifier.width(6.dp))
 
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     OutlinedButton(
@@ -208,6 +256,7 @@ fun AccountingScreen(viewModel: MainViewModel) {
                             showRateDialog = true
                         },
                         shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.onSurface),
                         contentPadding = ButtonDefaults.TextButtonContentPadding
                     ) {
                         Icon(imageVector = Icons.Default.History, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -225,7 +274,10 @@ fun AccountingScreen(viewModel: MainViewModel) {
                             }
                         },
                         shape = RoundedCornerShape(10.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = ColorPresent),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = ColorPresent,
+                            contentColor = Color.White
+                        ),
                         contentPadding = ButtonDefaults.TextButtonContentPadding
                     ) {
                         Icon(imageVector = Icons.Default.FileDownload, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -235,16 +287,28 @@ fun AccountingScreen(viewModel: MainViewModel) {
                 }
             }
 
-            Spacer(modifier = Modifier.height(8.dp))
-
-            // All-time Financial Summary Card
-            AllTimeAccountingSummaryCard(
-                snapshot = accountingSnapshot,
-                onOpenRateCheck = {
-                    rateTargetWorker = null
-                    showRateDialog = true
+            // Expandable All-Time Financial Summary Block
+            AnimatedVisibility(
+                visible = isSummaryExpanded,
+                enter = expandVertically(),
+                exit = shrinkVertically()
+            ) {
+                Column(modifier = Modifier.padding(top = 8.dp)) {
+                    Text(
+                        text = "Бухгалтерия • ${settings.companyName} • Работников: ${accountingSnapshot.workersCount} • Операций: ${accountingSnapshot.allOperations.size}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(bottom = 6.dp)
+                    )
+                    AllTimeAccountingSummaryCard(
+                        snapshot = accountingSnapshot,
+                        onOpenRateCheck = {
+                            rateTargetWorker = null
+                            showRateDialog = true
+                        }
+                    )
                 }
-            )
+            }
 
             Spacer(modifier = Modifier.height(8.dp))
 
